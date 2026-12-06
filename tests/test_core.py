@@ -95,3 +95,13 @@ def test_merge_channel_annotations_remaps_matched_keys():
 def test_invalid_config_rejected():
     with pytest.raises(ValueError):
         AudioCoreConfig(min_speaker_coverage=1.5)
+
+def test_equal_overlap_preserves_first_diarization_candidate():
+    rows, diagnostics = attribute_segments(
+        [{"start": 0, "end": 2}],
+        [{"speaker": "B", "start": 0, "end": 1},
+         {"speaker": "A", "start": 1, "end": 2}],
+        AudioCoreConfig(min_speaker_coverage=0, ambiguity_margin=0),
+    )
+    assert rows[0]["speaker_key"] == "B"
+    assert diagnostics[0]["decision"] == "assigned"

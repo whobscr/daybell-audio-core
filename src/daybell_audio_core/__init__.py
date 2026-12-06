@@ -8,7 +8,7 @@ from .intervals import merge_speaker_turns, overlap_seconds
 from .labels import normalize_speaker_labels
 from .smoothing import smooth_isolated_speaker_flips
 
-__version__ = "0.1.0"
+__version__ = "0.1.1"
 __all__ = [
     "AudioCoreConfig", "attribute_segments", "build_speaker_annotations",
     "cosine_similarity", "deduplicate_cross_channel_segments",

@@ -26,7 +26,7 @@ def attribute_segments(segments: Iterable[Mapping], turns: Iterable[Mapping],
             amount = overlap_seconds(start, end, turn["start"], turn["end"])
             if amount:
                 overlaps[turn["speaker"]] += amount
-        ranked = sorted(overlaps.items(), key=lambda x: (-x[1], x[0]))
+        ranked = sorted(overlaps.items(), key=lambda x: -x[1])  # stable: preserve diarization turn order for ties
         if not ranked:
             row.update(speaker_key=None, speaker_overlap_ratio=None)
             diagnostics.append({"segment_index": index, "decision": "no_overlap", "candidates": []})
