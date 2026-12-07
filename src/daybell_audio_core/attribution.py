@@ -1,5 +1,6 @@
 """Map transcript segments to diarization turns with explainable decisions."""
 from collections import defaultdict
+import math
 from collections.abc import Iterable, Mapping
 from .config import AudioCoreConfig
 from .intervals import overlap_seconds
@@ -12,14 +13,16 @@ def attribute_segments(segments: Iterable[Mapping], turns: Iterable[Mapping],
     valid = []
     for turn in turns:
         start, end = float(turn["start"]), float(turn["end"])
-        if start >= 0 and end > start and turn.get("speaker") is not None:
+        if (math.isfinite(start) and math.isfinite(end)
+                and start >= 0 and end > start and turn.get("speaker") is not None):
             valid.append({"speaker": str(turn["speaker"]), "start": start, "end": end})
     result, diagnostics = [], []
     for index, source in enumerate(segments):
         row = dict(source)
         start, end = float(row["start"]), float(row["end"])
         duration = end - start
-        if start < 0 or duration <= 0:
+        if (not math.isfinite(start) or not math.isfinite(end)
+                or start < 0 or duration <= 0):
             raise ValueError(f"Invalid segment interval at index {index}")
         overlaps = defaultdict(float)
         for turn in valid:
@@ -63,8 +66,12 @@ def build_speaker_annotations(turns: Iterable[Mapping], exclusive_turns: Iterabl
                               config: AudioCoreConfig | None = None):
     """Build PersonalHub-compatible speakers/turns/assignments plus diagnostics."""
     cfg = config or AudioCoreConfig()
-    valid_turns = [{"speaker": str(x["speaker"]), "start": float(x["start"]), "end": float(x["end"])}
-                   for x in turns if float(x["start"]) >= 0 and float(x["end"]) > float(x["start"])]
+    valid_turns = [
+        {"speaker": str(x["speaker"]), "start": float(x["start"]), "end": float(x["end"])}
+        for x in turns
+        if math.isfinite(float(x["start"])) and math.isfinite(float(x["end"]))
+        and float(x["start"]) >= 0 and float(x["end"]) > float(x["start"])
+    ]
     first, last, counts = {}, {}, {}
     for turn in valid_turns:
         key = turn["speaker"]
@@ -77,6 +84,7 @@ def build_speaker_annotations(turns: Iterable[Mapping], exclusive_turns: Iterabl
                  "turn_count": counts[key]} for i, key in enumerate(ordered)]
     exclusive = [{"speaker": str(x["speaker"]), "start": float(x["start"]), "end": float(x["end"])}
                  for x in exclusive_turns if str(x["speaker"]) in first
+                 and math.isfinite(float(x["start"])) and math.isfinite(float(x["end"]))
                  and float(x["start"]) >= 0 and float(x["end"]) > float(x["start"])]
     words = [{"start": a, "end": b, "text": text} for a, b, text in segments]
     assigned, diagnostics = attribute_segments(words, exclusive, cfg)

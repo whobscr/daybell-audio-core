@@ -105,3 +105,26 @@ def test_equal_overlap_preserves_first_diarization_candidate():
     )
     assert rows[0]["speaker_key"] == "B"
     assert diagnostics[0]["decision"] == "assigned"
+
+
+def test_invalid_non_finite_transcript_intervals_are_rejected():
+    for interval in [
+        {"start": float("nan"), "end": 1.0},
+        {"start": 0.0, "end": float("inf")},
+        {"start": float("-inf"), "end": 1.0},
+    ]:
+        with pytest.raises(ValueError, match="Invalid segment interval"):
+            attribute_segments([interval], [])
+
+
+def test_non_finite_diarization_turns_are_ignored():
+    rows, diagnostics = attribute_segments(
+        [{"start": 0.0, "end": 1.0}],
+        [
+            {"speaker": "invalid-nan", "start": float("nan"), "end": 1.0},
+            {"speaker": "invalid-inf", "start": 0.0, "end": float("inf")},
+            {"speaker": "valid", "start": 0.1, "end": 0.9},
+        ],
+    )
+    assert rows[0]["speaker_key"] == "valid"
+    assert diagnostics[0]["decision"] == "assigned"
