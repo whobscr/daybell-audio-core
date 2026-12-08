@@ -69,10 +69,10 @@ never outrank explicit edits. Schema v1 and legacy documents without field
 metadata are migrated using fallback ranks; unknown future fields are ignored
 on read and are never overwritten by an older client.
 
-Transcript attribution intentionally preserves the first diarization candidate
-on an exact equal-overlap tie, maintaining the historical PersonalHub contract.
-Embedding identity and cross-channel matching instead reject exact threshold or
-margin boundaries as ambiguous.
+Transcript attribution resolves exact equal-overlap ties by canonical diarization
+turn order (start, end, speaker), so input iteration order cannot change the result.
+Embedding identity and cross-channel matching reject exact threshold or margin
+boundaries as ambiguous.
 
 PersonalHub is the authoritative synchronization coordinator. Every Windows
 installation must have its own persistent client id. Clients submit only
@@ -82,24 +82,37 @@ more than five minutes ahead of server time and record the clamp in diagnostics.
 All clients periodically fetch the latest canonical document so settings
 changed on another machine propagate automatically.
 
-A configuration document's `algorithm_version` is preserved. If documents
-from different algorithm versions are merged, the result records a
-`mixed:` provenance value rather than pretending the merged document belongs
-to the current algorithm version.
+A configuration document's `algorithm_version` is tracked with its own
+timestamp/client/change metadata. Merging equally ranked documents from
+different algorithm versions records a `mixed:` provenance value. A subsequent
+edit made by the current library version advances that metadata and completes
+the migration, so `mixed:` does not remain permanently stuck. Schema-2 partial
+documents without per-field metadata are treated as legacy imports: their
+explicit values are applied rather than compared with fallback defaults.
 
 ## Embedding profiles
 
-For order-independent ECAPA profile updates, persist the raw `sum_vector` and
-`sample_count` using `merge_embedding_centroid_state`; normalize only when
-comparing via `embedding_centroid`. The legacy
-`merge_embedding_centroid` helper accepts a normalized centroid and cannot
-reconstruct the raw sum, so new integrations must use the accumulator API.
+For order-independent ECAPA profile updates, persist the serialized exact-decimal
+`sum_vector` and `sample_count` returned by `merge_embedding_centroid_state`;
+normalize only when comparing via `embedding_centroid`. The accumulator sum is
+stored as decimal strings so JSON persistence does not round after each sample.
+Existing float sums remain readable, but precision already lost by old updates
+cannot be reconstructed. The legacy `merge_embedding_centroid` helper accepts
+a normalized centroid and is order-dependent; it emits a deprecation warning,
+so new integrations must use the accumulator API. Embeddings with a maximum
+absolute component below `1e-12` are rejected as degenerate, preserving the
+previous near-zero-vector contract. Candidate keys passed to
+`match_embedding_candidates` must be unique stable strings or integers;
+duplicate or unstable keys raise `ValueError` rather than producing a
+non-deterministic match.
 
 ## Design boundary
 
 The core owns deterministic post-inference math and portable configuration.
 Hosts own device/audio capture, model loading and inference, model-specific
-settings (including DIART cluster distance), persistence, localization and UI.
+settings (including DIART cluster distance), persistence and UI. Default speaker
+labels remain Russian (`Спикер N`) for PersonalHub compatibility; hosts can
+supply `speaker_label_factory` to localize them explicitly.
 
 ## Development
 

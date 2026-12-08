@@ -180,3 +180,43 @@ def test_exact_positive_ambiguity_margin_is_rejected():
     )
     assert rows[0]["speaker_key"] is None
     assert diagnostics[0]["decision"] == "ambiguous"
+
+
+def test_smoothed_annotation_keeps_transferred_confidence():
+    result = build_speaker_annotations(
+        [
+            {"speaker": "A", "start": 0.0, "end": 1.0},
+            {"speaker": "B", "start": 1.4, "end": 1.6},
+            {"speaker": "A", "start": 2.0, "end": 3.0},
+        ],
+        [
+            {"speaker": "A", "start": 0.0, "end": 1.0},
+            {"speaker": "B", "start": 1.4, "end": 1.6},
+            {"speaker": "A", "start": 2.0, "end": 3.0},
+        ],
+        [(0.1, 0.9, "first"), (1.1, 1.9, "middle"), (2.1, 2.9, "last")],
+        AudioCoreConfig(min_speaker_coverage=0.2, ambiguity_margin=0.0),
+    )
+    assert result["assignments"][1]["speaker_key"] == "A"
+    assert result["assignments"][1]["overlap_ratio"] == pytest.approx(1.0)
+    assert result["assignments"][1]["overlap_ratio"] > 0.0
+
+
+def test_equal_overlap_tie_break_is_independent_of_turn_input_order():
+    config = AudioCoreConfig(min_speaker_coverage=0.0, ambiguity_margin=0.0)
+    turns = [
+        {"speaker": "B", "start": 0.0, "end": 1.0},
+        {"speaker": "A", "start": 1.0, "end": 2.0},
+    ]
+    first, _ = attribute_segments([{"start": 0.0, "end": 2.0}], turns, config)
+    second, _ = attribute_segments([{"start": 0.0, "end": 2.0}], list(reversed(turns)), config)
+    assert first[0]["speaker_key"] == second[0]["speaker_key"] == "B"
+
+
+def test_default_speaker_labels_preserve_russian_host_contract():
+    result = build_speaker_annotations(
+        [{"speaker": "A", "start": 0.0, "end": 1.0}],
+        [{"speaker": "A", "start": 0.0, "end": 1.0}],
+        [(0.0, 1.0, "text")],
+    )
+    assert result["speakers"][0]["display_name"] == "Спикер 1"

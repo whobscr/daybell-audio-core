@@ -53,7 +53,7 @@ def merge_channel_annotations(annotations_by_channel: Mapping[int, Mapping],
                               *, speaker_label_factory=None):
     """Assign global speaker IDs, remap turns and restore requested segment order."""
     matches = matches or {}
-    label_factory = speaker_label_factory or (lambda index: f"Speaker {index}")
+    label_factory = speaker_label_factory or (lambda index: f"Спикер {index}")
     rows = []
     for channel, annotation in annotations_by_channel.items():
         for speaker in annotation.get("speakers", []):

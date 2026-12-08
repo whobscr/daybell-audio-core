@@ -161,3 +161,49 @@ def test_change_id_is_preserved_and_diart_threshold_is_host_validated():
     assert document["config"]["diart_cluster_threshold"] == 1.8
     with pytest.raises(ValueError):
         AudioCoreConfig(diart_cluster_threshold=float("nan"))
+
+
+def test_schema_v2_partial_without_versions_applies_values_below_defaults():
+    merged = merge_config_documents({
+        "schema_version": 2,
+        "config": {"min_speaker_coverage": 0.4, "smoothing_enabled": False},
+    })
+    assert merged["config"]["min_speaker_coverage"] == 0.4
+    assert merged["config"]["smoothing_enabled"] is False
+
+
+def test_empty_document_defaults_to_current_schema_and_algorithm():
+    assert merge_config_documents({})["algorithm_version"] == ALGORITHM_VERSION
+    assert merge_config_documents()["algorithm_version"] == ALGORITHM_VERSION
+
+
+def test_algorithm_provenance_can_finish_mixed_migration():
+    legacy = {"schema_version": 1, "algorithm_version": "1",
+              "config": {"min_speaker_coverage": 0.4}}
+    mixed = merge_config_documents(create_config_document(), legacy)
+    assert mixed["algorithm_version"] == "mixed:1,2"
+    migrated = update_config_document(
+        mixed, {"live_speaker_coverage": 0.4},
+        client_id="current-client", updated_at="2026-12-08T12:00:00Z",
+    )
+    assert migrated["algorithm_version"] == ALGORITHM_VERSION
+    assert merge_config_documents(migrated, create_config_document())["algorithm_version"] == ALGORITHM_VERSION
+
+
+def test_empty_timestamp_is_rejected_and_dotnet_offsets_are_normalized():
+    with pytest.raises(ValueError):
+        update_config_document(create_config_document(), {"min_speaker_coverage": 0.4},
+                               client_id="pc", updated_at="")
+    for timestamp in ("2026-12-08T10:00:00.123456789+0300",
+                      "2026-12-08T10:00:00.123456789z"):
+        doc = update_config_document(create_config_document(), {"min_speaker_coverage": 0.4},
+                                     client_id="pc", updated_at=timestamp)
+        assert doc["field_versions"]["min_speaker_coverage"]["updated_at"].endswith("Z")
+
+
+def test_field_metadata_requires_updated_at():
+    with pytest.raises(ValueError, match="requires updated_at"):
+        merge_config_documents({
+            "schema_version": 2, "config": {"min_speaker_coverage": 0.4},
+            "field_versions": {"min_speaker_coverage": {"client_id": "pc", "change_id": "x"}},
+        })

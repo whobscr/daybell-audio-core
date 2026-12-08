@@ -12,17 +12,17 @@ def attribute_segments(segments: Iterable[Mapping], turns: Iterable[Mapping],
                        config: AudioCoreConfig | None = None):
     """Return copied segments and diagnostics.
 
-    Equal-overlap candidates preserve the first diarization candidate, matching
-    the historical PersonalHub contract. A zero ambiguity margin therefore
-    allows an exact tie to be assigned deterministically.
+    Equal-overlap candidates use canonical turn order (start, end, speaker),
+    so a zero-margin tie is independent of host iteration order.
     """
     cfg = config or AudioCoreConfig()
     valid = []
-    for order, turn in enumerate(turns):
+    for turn in turns:
         start, end = float(turn["start"]), float(turn["end"])
         if (math.isfinite(start) and math.isfinite(end)
                 and start >= 0 and end > start and turn.get("speaker") is not None):
-            valid.append({"speaker": str(turn["speaker"]), "start": start, "end": end, "_order": order})
+            valid.append({"speaker": str(turn["speaker"]), "start": start, "end": end})
+    valid.sort(key=lambda turn: (turn["start"], turn["end"], turn["speaker"]))
     result, diagnostics = [], []
     for index, source in enumerate(segments):
         row = dict(source)
@@ -35,13 +35,13 @@ def attribute_segments(segments: Iterable[Mapping], turns: Iterable[Mapping],
             left = max(start, turn["start"])
             right = min(end, turn["end"])
             if right > left:
-                parts[turn["speaker"]].append((turn["_order"], left, right))
+                parts[turn["speaker"]].append((left, right))
         overlaps = {}
         for speaker, spans in parts.items():
-            spans.sort(key=lambda item: (item[1], item[2], item[0]))
+            spans.sort(key=lambda item: (item[0], item[1]))
             covered = []
             current_start = current_end = None
-            for _order, left, right in spans:
+            for left, right in spans:
                 if current_start is None:
                     current_start, current_end = left, right
                 elif left <= current_end:
@@ -94,7 +94,7 @@ def build_speaker_annotations(turns: Iterable[Mapping], exclusive_turns: Iterabl
                               segments: Iterable[tuple[float, float, str]],
                               config: AudioCoreConfig | None = None, *,
                               speaker_label_factory=None):
-    """Build PersonalHub-compatible annotations and turn-relative overlap ratios."""
+    """Build annotations; smoothed words inherit adjacent assignment confidence."""
     cfg = config or AudioCoreConfig()
     valid_turns = [
         {"speaker": str(x["speaker"]), "start": float(x["start"]), "end": float(x["end"])}
@@ -109,7 +109,7 @@ def build_speaker_annotations(turns: Iterable[Mapping], exclusive_turns: Iterabl
         last[key] = max(last.get(key, turn["end"]), turn["end"])
         counts[key] = counts.get(key, 0) + 1
     ordered = sorted(first, key=lambda x: (first[x], x))
-    label_factory = speaker_label_factory or (lambda index: f"Speaker {index}")
+    label_factory = speaker_label_factory or (lambda index: f"Спикер {index}")
     speakers = [{"speaker_key": key, "display_name": label_factory(i+1),
                  "first_seen_seconds": first[key], "last_seen_seconds": last[key],
                  "turn_count": counts[key]} for i, key in enumerate(ordered)]
@@ -124,13 +124,16 @@ def build_speaker_annotations(turns: Iterable[Mapping], exclusive_turns: Iterabl
         speaker = word.get("speaker_key")
         ratio = None
         if speaker is not None:
-            duration = float(word["end"]) - float(word["start"])
-            ratio = max(
-                (overlap_seconds(word["start"], word["end"], turn["start"], turn["end"])
-                 / (turn["end"] - turn["start"])
-                 for turn in exclusive if turn["speaker"] == speaker),
-                default=0.0,
-            )
+            if word.get("speaker_assignment_smoothed"):
+                ratio = float(word.get("speaker_overlap_ratio") or 0.0)
+            else:
+                ratio = max(
+                    (overlap_seconds(word["start"], word["end"], turn["start"], turn["end"])
+                     / (turn["end"] - turn["start"])
+                     for turn in exclusive if turn["speaker"] == speaker),
+                    default=0.0,
+                )
+            ratio = round(ratio, 9)
         assignments.append({"speaker_key": speaker, "overlap_ratio": ratio})
     return {"speakers": speakers, "turns": valid_turns,
             "assignments": assignments, "diagnostics": diagnostics}

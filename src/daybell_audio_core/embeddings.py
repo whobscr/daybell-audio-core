@@ -2,6 +2,9 @@
 from __future__ import annotations
 
 import math
+import sys
+import warnings
+from decimal import Decimal, InvalidOperation, localcontext
 from collections.abc import Iterable, Sequence
 
 from .config import AudioCoreConfig
@@ -22,8 +25,8 @@ def normalize_embedding(vector: Sequence[float]) -> list[float]:
     if values is None:
         raise ValueError("Embedding must be finite and non-empty")
     scale = max(abs(value) for value in values)
-    if scale == 0:
-        raise ValueError("Embedding must have a finite, non-zero norm")
+    if scale < 1e-12:
+        raise ValueError("Embedding norm is zero or below the supported minimum")
     scaled = [value / scale for value in values]
     norm = math.hypot(*scaled)
     if not math.isfinite(norm) or norm == 0:
@@ -81,9 +84,25 @@ def match_embedding_candidates(
     return key, best
 
 
-def merge_embedding_centroid_state(sum_vector: Sequence[float] | None, sample_count: int,
-                                   incoming: Sequence[float]) -> tuple[list[float], int]:
-    """Accumulate raw vectors; normalize only when deriving a comparison vector."""
+def _as_exact_decimal(value: float | str) -> Decimal:
+    try:
+        if isinstance(value, bool):
+            raise InvalidOperation
+        result = Decimal(value) if isinstance(value, str) else Decimal.from_float(float(value))
+    except (InvalidOperation, TypeError, ValueError, OverflowError) as exc:
+        raise ValueError("Embedding accumulator values must be finite numbers") from exc
+    if not result.is_finite():
+        raise ValueError("Embedding accumulator values must be finite numbers")
+    return result
+
+
+def merge_embedding_centroid_state(sum_vector: Sequence[float | str] | None, sample_count: int,
+                                   incoming: Sequence[float]) -> tuple[list[str], int]:
+    """Accumulate exact decimal representations of binary float samples.
+
+    The serialized decimal sum is associative and independent of sample order;
+    unlike a float running sum it does not round after each update.
+    """
     if isinstance(sample_count, bool) or not isinstance(sample_count, int) or sample_count < 0:
         raise ValueError("sample_count must be an integer >= 0")
     new = _finite_vector(incoming)
@@ -92,19 +111,27 @@ def merge_embedding_centroid_state(sum_vector: Sequence[float] | None, sample_co
     if sum_vector is None:
         if sample_count != 0:
             raise ValueError("A non-zero sample_count requires sum_vector")
-        return list(new), 1
-    old = _finite_vector(sum_vector)
-    if old is None or len(old) != len(new):
-        raise ValueError("Embedding accumulator dimensions do not match")
-    if sample_count < 1:
-        raise ValueError("An existing sum_vector requires sample_count >= 1")
-    total = [math.fsum((a, b)) for a, b in zip(old, new)]
-    if not all(math.isfinite(x) for x in total):
+        old_values = [Decimal(0) for _ in new]
+    else:
+        if len(sum_vector) != len(new):
+            raise ValueError("Embedding accumulator dimensions do not match")
+        if sample_count < 1:
+            raise ValueError("An existing sum_vector requires sample_count >= 1")
+        old_values = [_as_exact_decimal(value) for value in sum_vector]
+    try:
+        with localcontext() as context:
+            context.prec = 2048
+            total = [old + Decimal.from_float(value) for old, value in zip(old_values, new)]
+    except (InvalidOperation, OverflowError) as exc:
+        raise ValueError("Embedding accumulator overflowed") from exc
+    max_float = Decimal.from_float(sys.float_info.max)
+    if any(not value.is_finite() or abs(value) > max_float for value in total):
         raise ValueError("Embedding accumulator overflowed")
-    return total, sample_count + 1
+    return [str(value) for value in total], sample_count + 1
 
 
-def embedding_centroid(sum_vector: Sequence[float], sample_count: int) -> list[float]:
+
+def embedding_centroid(sum_vector: Sequence[float | str], sample_count: int) -> list[float]:
     if isinstance(sample_count, bool) or not isinstance(sample_count, int) or sample_count < 1:
         raise ValueError("sample_count must be an integer >= 1")
     return normalize_embedding(sum_vector)
@@ -115,6 +142,11 @@ def merge_embedding_centroid(existing: Sequence[float], incoming: Sequence[float
     """Legacy normalized-centroid helper; new integrations must persist raw sum + count."""
     if isinstance(sample_count, bool) or not isinstance(sample_count, int) or sample_count < 1:
         raise ValueError("sample_count must be an integer >= 1")
+    warnings.warn(
+        "merge_embedding_centroid is legacy and order-dependent; persist raw sum_vector "
+        "and sample_count with merge_embedding_centroid_state instead",
+        DeprecationWarning, stacklevel=2,
+    )
     old, new = normalize_embedding(existing), normalize_embedding(incoming)
     if len(old) != len(new):
         raise ValueError("Speaker embedding dimensions do not match")

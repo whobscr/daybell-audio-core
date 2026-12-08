@@ -16,7 +16,8 @@ def test_normalize_and_cosine_similarity():
 def test_cosine_similarity_handles_overflow_and_clamps():
     assert cosine_similarity([1e308, 1e308], [1e308, 1e308]) == pytest.approx(1.0)
     assert cosine_similarity([float("nan"), 1], [1, 0]) is None
-    assert cosine_similarity([1e-300, 0], [1e-300, 0]) == pytest.approx(1.0)
+    with pytest.raises(ValueError):
+        normalize_embedding([1e-300, 0])
 
 
 def test_profile_match_requires_threshold_and_margin():
@@ -53,7 +54,7 @@ def test_centroid_accumulator_is_order_independent():
     second = (None, 0)
     for vector in reversed(vectors):
         second = merge_embedding_centroid_state(second[0], second[1], vector)
-    assert first[0] == pytest.approx(second[0])
+    assert [float(x) for x in first[0]] == pytest.approx([float(x) for x in second[0]])
     assert embedding_centroid(*first) == pytest.approx(embedding_centroid(*second))
 
 
@@ -61,3 +62,28 @@ def test_legacy_centroid_helper_validates_sample_count():
     with pytest.raises(ValueError):
         merge_embedding_centroid([1, 0], [0, 1], 0)
     assert math.sqrt(sum(x*x for x in merge_embedding_centroid([1, 0], [0, 1], 1))) == pytest.approx(1)
+
+
+def test_centroid_accumulator_is_order_independent_with_large_cancellation():
+    vectors = [[1e16, 0.0], [1.0, 1.0], [-1e16, 0.0], [0.0, 1.0]]
+    states = []
+    for ordered in (vectors, [vectors[0], vectors[2], vectors[1], vectors[3]],
+                    list(reversed(vectors))):
+        state = (None, 0)
+        for vector in ordered:
+            state = merge_embedding_centroid_state(state[0], state[1], vector)
+        states.append(state)
+    assert states[0] == states[1] == states[2]
+    assert [float(x) for x in states[0][0]] == pytest.approx([1.0, 2.0])
+    assert embedding_centroid(*states[0]) == pytest.approx(embedding_centroid(*states[2]))
+
+
+def test_centroid_accumulator_overflow_raises_value_error():
+    state = merge_embedding_centroid_state(None, 0, [1e308, 0.0])
+    with pytest.raises(ValueError, match="overflowed"):
+        merge_embedding_centroid_state(state[0], state[1], [1e308, 0.0])
+
+
+def test_legacy_centroid_helper_emits_deprecation_warning():
+    with pytest.warns(DeprecationWarning, match="order-dependent"):
+        merge_embedding_centroid([1, 0], [0, 1], 1)

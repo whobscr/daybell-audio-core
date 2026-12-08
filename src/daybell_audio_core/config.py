@@ -83,9 +83,12 @@ def _utc_timestamp(value: str | datetime) -> tuple[datetime, str]:
     if isinstance(value, datetime):
         parsed = value
     elif isinstance(value, str):
-        normalized = re.sub(r"(\.\d{6})\d+(?=(?:Z|[+-]\d\d:\d\d)$)", r"\1", value)
+        normalized = value.strip()
+        normalized = re.sub(r"[zZ]$", "+00:00", normalized)
+        normalized = re.sub(r"([+-]\d{2})(\d{2})$", r"\1:\2", normalized)
+        normalized = re.sub(r"(\.\d{6})\d+(?=(?:[+-]\d{2}:\d{2})$)", r"\1", normalized)
         try:
-            parsed = datetime.fromisoformat(normalized.replace("Z", "+00:00"))
+            parsed = datetime.fromisoformat(normalized)
         except ValueError as exc:
             raise ValueError("updated_at must be an ISO-8601 timestamp") from exc
     else:
@@ -156,7 +159,10 @@ def create_config_document(config: AudioCoreConfig | dict | None = None, *,
     versions = {name: dict(_DEFAULT_META) for name in _CONFIG_FIELDS}
     for name in supplied:
         versions[name] = {"updated_at": timestamp, "client_id": client, "change_id": change_id}
+    algorithm_meta = (dict(_DEFAULT_META) if timestamp == _EPOCH else
+                      {"updated_at": timestamp, "client_id": client, "change_id": change_id})
     return {"schema_version": CONFIG_SCHEMA_VERSION, "algorithm_version": ALGORITHM_VERSION,
+            "algorithm_version_metadata": algorithm_meta,
             "config": values, "field_versions": versions}
 
 
@@ -175,9 +181,12 @@ def update_config_document(document: dict, changes: dict, *, client_id: str,
     normalized = _validate_values(changes)
     client = _validate_client_id(client_id)
     change = _validate_change_id(change_id) if change_id is not None else str(uuid4())
-    _, timestamp = _utc_timestamp(updated_at or datetime.now(timezone.utc))
+    _, timestamp = _utc_timestamp(datetime.now(timezone.utc) if updated_at is None else updated_at)
     result = {"schema_version": CONFIG_SCHEMA_VERSION,
-              "algorithm_version": current["algorithm_version"],
+              "algorithm_version": ALGORITHM_VERSION,
+              "algorithm_version_metadata": {
+                  "updated_at": timestamp, "client_id": client, "change_id": change
+              },
               "config": dict(current["config"]),
               "field_versions": {key: dict(value) for key, value in current["field_versions"].items()}}
     for name, value in normalized.items():
@@ -190,7 +199,9 @@ def update_config_document(document: dict, changes: dict, *, client_id: str,
 def _document_rank(metadata: dict, value: Any):
     if not isinstance(metadata, dict):
         raise ValueError("field version metadata must be an object")
-    parsed, normalized_timestamp = _utc_timestamp(metadata.get("updated_at", _EPOCH))
+    if "updated_at" not in metadata:
+        raise ValueError("field version metadata requires updated_at")
+    parsed, normalized_timestamp = _utc_timestamp(metadata["updated_at"])
     client_id, change_id = metadata.get("client_id", ""), metadata.get("change_id", "")
     if not isinstance(client_id, str) or not isinstance(change_id, str):
         raise ValueError("field version client_id and change_id must be strings")
@@ -203,23 +214,38 @@ def merge_config_documents(*documents: dict | None) -> dict:
     values = dict(_CONFIG_DEFAULTS)
     versions = {key: dict(_DEFAULT_META) for key in _CONFIG_FIELDS}
     ranks = {key: _document_rank(_DEFAULT_META, values[key])[0] for key in _CONFIG_FIELDS}
-    algorithm_versions: set[str] = set()
+    algorithm_rank = None
+    algorithm_values: set[str] = set()
+    algorithm = ALGORITHM_VERSION
 
     for document in documents:
         if document is None:
             continue
         if not isinstance(document, dict):
             raise ValueError("Configuration document must be an object")
-        schema = document.get("schema_version", 1)
+        schema = document.get("schema_version", CONFIG_SCHEMA_VERSION)
         if isinstance(schema, bool) or schema not in (1, CONFIG_SCHEMA_VERSION):
             raise ValueError(f"Unsupported audio-core configuration schema: {schema}")
-        algorithm = document.get("algorithm_version", "1" if schema == 1 else ALGORITHM_VERSION)
-        if not isinstance(algorithm, str) or not algorithm.strip():
+        incoming_algorithm = document.get("algorithm_version", "1" if schema == 1 else ALGORITHM_VERSION)
+        if not isinstance(incoming_algorithm, str) or not incoming_algorithm.strip():
             raise ValueError("algorithm_version must be a non-empty string")
-        if algorithm.startswith("mixed:"):
-            algorithm_versions.update(part for part in algorithm[6:].split(",") if part)
-        else:
-            algorithm_versions.add(algorithm)
+        algorithm_meta = document.get("algorithm_version_metadata")
+        if algorithm_meta is None:
+            algorithm_meta = dict(_DEFAULT_META)
+        incoming_rank, _ = _document_rank(algorithm_meta, incoming_algorithm)
+        incoming_base = incoming_rank[:3]
+        current_base = algorithm_rank[:3] if algorithm_rank is not None else None
+        if current_base is None or incoming_base > current_base:
+            algorithm_values = (set(incoming_algorithm[6:].split(","))
+                                if incoming_algorithm.startswith("mixed:") else {incoming_algorithm})
+            algorithm_rank = incoming_rank
+        elif incoming_base == current_base:
+            if incoming_algorithm.startswith("mixed:"):
+                algorithm_values.update(part for part in incoming_algorithm[6:].split(",") if part)
+            else:
+                algorithm_values.add(incoming_algorithm)
+        algorithm = (next(iter(algorithm_values)) if len(algorithm_values) == 1
+                     else "mixed:" + ",".join(sorted(algorithm_values)))
         raw = document.get("config") or {}
         if not isinstance(raw, dict):
             raise ValueError("config must be an object")
@@ -229,7 +255,7 @@ def merge_config_documents(*documents: dict | None) -> dict:
             raise ValueError("field_versions must be an object")
         legacy_meta = {"updated_at": _EPOCH, "client_id": "legacy", "change_id": "legacy"}
         for name, value in incoming.items():
-            metadata = field_versions.get(name, legacy_meta if schema == 1 else _DEFAULT_META)
+            metadata = field_versions.get(name, legacy_meta)
             rank, stamp = _document_rank(metadata, value)
             if rank > ranks[name]:
                 values[name] = value
@@ -238,11 +264,11 @@ def merge_config_documents(*documents: dict | None) -> dict:
                                   "change_id": metadata.get("change_id", "")}
                 ranks[name] = rank
 
-    if not algorithm_versions:
-        algorithm = ALGORITHM_VERSION
-    elif len(algorithm_versions) == 1:
-        algorithm = next(iter(algorithm_versions))
-    else:
-        algorithm = "mixed:" + ",".join(sorted(algorithm_versions))
+    algorithm_metadata = (
+        {"updated_at": algorithm_rank[0].isoformat(timespec="microseconds").replace("+00:00", "Z"),
+         "client_id": algorithm_rank[1], "change_id": algorithm_rank[2]}
+        if algorithm_rank is not None else dict(_DEFAULT_META)
+    )
     return {"schema_version": CONFIG_SCHEMA_VERSION, "algorithm_version": algorithm,
+            "algorithm_version_metadata": algorithm_metadata,
             "config": values, "field_versions": versions}
