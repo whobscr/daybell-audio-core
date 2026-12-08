@@ -2,34 +2,57 @@
 from collections import defaultdict
 import math
 from collections.abc import Iterable, Mapping
+
 from .config import AudioCoreConfig
 from .intervals import overlap_seconds
 from .smoothing import smooth_isolated_speaker_flips
 
+
 def attribute_segments(segments: Iterable[Mapping], turns: Iterable[Mapping],
                        config: AudioCoreConfig | None = None):
-    """Return copied segments and diagnostics: assigned/no_overlap/insufficient_coverage/ambiguous."""
+    """Return copied segments and diagnostics.
+
+    Equal-overlap candidates preserve the first diarization candidate, matching
+    the historical PersonalHub contract. A zero ambiguity margin therefore
+    allows an exact tie to be assigned deterministically.
+    """
     cfg = config or AudioCoreConfig()
     valid = []
-    for turn in turns:
+    for order, turn in enumerate(turns):
         start, end = float(turn["start"]), float(turn["end"])
         if (math.isfinite(start) and math.isfinite(end)
                 and start >= 0 and end > start and turn.get("speaker") is not None):
-            valid.append({"speaker": str(turn["speaker"]), "start": start, "end": end})
+            valid.append({"speaker": str(turn["speaker"]), "start": start, "end": end, "_order": order})
     result, diagnostics = [], []
     for index, source in enumerate(segments):
         row = dict(source)
         start, end = float(row["start"]), float(row["end"])
         duration = end - start
-        if (not math.isfinite(start) or not math.isfinite(end)
-                or start < 0 or duration <= 0):
+        if not math.isfinite(start) or not math.isfinite(end) or start < 0 or duration <= 0:
             raise ValueError(f"Invalid segment interval at index {index}")
-        overlaps = defaultdict(float)
+        parts = defaultdict(list)
         for turn in valid:
-            amount = overlap_seconds(start, end, turn["start"], turn["end"])
-            if amount:
-                overlaps[turn["speaker"]] += amount
-        ranked = sorted(overlaps.items(), key=lambda x: -x[1])  # stable: preserve diarization turn order for ties
+            left = max(start, turn["start"])
+            right = min(end, turn["end"])
+            if right > left:
+                parts[turn["speaker"]].append((turn["_order"], left, right))
+        overlaps = {}
+        for speaker, spans in parts.items():
+            spans.sort(key=lambda item: (item[1], item[2], item[0]))
+            covered = []
+            current_start = current_end = None
+            for _order, left, right in spans:
+                if current_start is None:
+                    current_start, current_end = left, right
+                elif left <= current_end:
+                    current_end = max(current_end, right)
+                else:
+                    covered.append(current_end - current_start)
+                    current_start, current_end = left, right
+            if current_start is not None:
+                covered.append(current_end - current_start)
+            overlaps[speaker] = math.fsum(covered)
+        ranked = sorted(overlaps.items(), key=lambda item: -item[1])
         if not ranked:
             row.update(speaker_key=None, speaker_overlap_ratio=None)
             diagnostics.append({"segment_index": index, "decision": "no_overlap", "candidates": []})
@@ -37,10 +60,13 @@ def attribute_segments(segments: Iterable[Mapping], turns: Iterable[Mapping],
             continue
         key, best = ranked[0]
         second = ranked[1][1] if len(ranked) > 1 else 0.0
-        coverage, margin = min(1.0, best/duration), (best-second)/duration
-        if coverage < cfg.min_speaker_coverage:
+        # Normalize small floating-point differences caused by interval
+        # fragmentation before applying strict decision boundaries.
+        coverage = min(1.0, round(best / duration, 9))
+        margin = max(0.0, round((best - second) / duration, 9))
+        if coverage <= cfg.min_speaker_coverage:
             decision, assigned = "insufficient_coverage", None
-        elif margin < cfg.ambiguity_margin:
+        elif cfg.ambiguity_margin > 0 and margin <= cfg.ambiguity_margin:
             decision, assigned = "ambiguous", None
         else:
             decision, assigned = "assigned", key
@@ -50,8 +76,10 @@ def attribute_segments(segments: Iterable[Mapping], turns: Iterable[Mapping],
             "segment_index": index, "decision": decision, "speaker_key": assigned,
             "coverage": coverage, "margin": margin, "best_candidate": key,
             "best_overlap_seconds": best, "second_overlap_seconds": second,
-            "candidates": [{"speaker_key": k, "overlap_seconds": v,
-                            "coverage": min(1.0, v/duration)} for k, v in ranked],
+            "candidates": [
+                {"speaker_key": candidate, "overlap_seconds": amount,
+                 "coverage": min(1.0, round(amount / duration, 9))} for candidate, amount in ranked
+            ],
         })
         result.append(row)
     if cfg.smoothing_enabled:
@@ -61,10 +89,12 @@ def attribute_segments(segments: Iterable[Mapping], turns: Iterable[Mapping],
                            for x in smooth_diag if x["decision"] == "smoothed_isolated_flip")
     return result, diagnostics
 
+
 def build_speaker_annotations(turns: Iterable[Mapping], exclusive_turns: Iterable[Mapping],
                               segments: Iterable[tuple[float, float, str]],
-                              config: AudioCoreConfig | None = None):
-    """Build PersonalHub-compatible speakers/turns/assignments plus diagnostics."""
+                              config: AudioCoreConfig | None = None, *,
+                              speaker_label_factory=None):
+    """Build PersonalHub-compatible annotations and turn-relative overlap ratios."""
     cfg = config or AudioCoreConfig()
     valid_turns = [
         {"speaker": str(x["speaker"]), "start": float(x["start"]), "end": float(x["end"])}
@@ -79,7 +109,8 @@ def build_speaker_annotations(turns: Iterable[Mapping], exclusive_turns: Iterabl
         last[key] = max(last.get(key, turn["end"]), turn["end"])
         counts[key] = counts.get(key, 0) + 1
     ordered = sorted(first, key=lambda x: (first[x], x))
-    speakers = [{"speaker_key": key, "display_name": f"Спикер {i+1}",
+    label_factory = speaker_label_factory or (lambda index: f"Speaker {index}")
+    speakers = [{"speaker_key": key, "display_name": label_factory(i+1),
                  "first_seen_seconds": first[key], "last_seen_seconds": last[key],
                  "turn_count": counts[key]} for i, key in enumerate(ordered)]
     exclusive = [{"speaker": str(x["speaker"]), "start": float(x["start"]), "end": float(x["end"])}
@@ -88,7 +119,18 @@ def build_speaker_annotations(turns: Iterable[Mapping], exclusive_turns: Iterabl
                  and float(x["start"]) >= 0 and float(x["end"]) > float(x["start"])]
     words = [{"start": a, "end": b, "text": text} for a, b, text in segments]
     assigned, diagnostics = attribute_segments(words, exclusive, cfg)
-    assignments = [{"speaker_key": x.get("speaker_key"),
-                    "overlap_ratio": x.get("speaker_overlap_ratio")} for x in assigned]
+    assignments = []
+    for word in assigned:
+        speaker = word.get("speaker_key")
+        ratio = None
+        if speaker is not None:
+            duration = float(word["end"]) - float(word["start"])
+            ratio = max(
+                (overlap_seconds(word["start"], word["end"], turn["start"], turn["end"])
+                 / (turn["end"] - turn["start"])
+                 for turn in exclusive if turn["speaker"] == speaker),
+                default=0.0,
+            )
+        assignments.append({"speaker_key": speaker, "overlap_ratio": ratio})
     return {"speakers": speakers, "turns": valid_turns,
             "assignments": assignments, "diagnostics": diagnostics}
